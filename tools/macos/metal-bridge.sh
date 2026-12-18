@@ -445,9 +445,18 @@ static NSMutableArray<id<MTLHeap>> *tex_heaps, *rt_heaps, *buf_heaps;
 static double pool_used;
 static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n)
 {
+    // Snapshot before iterating: prune_heap_pool_locked (called from
+    // prune_empty_tex_heaps) modifies the same pools via removeObjectAtIndex.
+    // Fast-enumerating while another thread removes objects raises
+    // "Collection was mutated while being enumerated".  A copy is cheap
+    // because a heap pool rarely exceeds a few hundred entries.  Iterating
+    // over a snapshot also gives a consistent view across all three calls
+    // in say_memory (tex, rt, buf) instead of seeing the pool shrink between
+    // the first and last pool_gib invocation.
+    NSArray<id<MTLHeap>> *snap = [pool copy];
     double t = 0, u = 0;
-    *n = (int)pool.count;
-    for (id<MTLHeap> h in pool) { t += h.size; u += h.usedSize; }
+    *n = (int)snap.count;
+    for (id<MTLHeap> h in snap) { t += h.size; u += h.usedSize; }
     pool_used = u / 1073741824.0;
     return t / 1073741824.0;
 }
@@ -8620,8 +8629,14 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 struct memory_args { u64 target, detail, allocated, working_set, pruned, tex, tex_used, rt, rt_used, buf, buf_used, resident; };
 static void pool_bytes_locked(NSMutableArray<id<MTLHeap>> *pool, u64 *size, u64 *used)
 {
+    // Snapshot before iterating for the same reason as pool_gib:
+    // prune_heap_pool_locked modifies pools via removeObjectAtIndex.
+    // Even though this function is called under tex_heap_lock / buf_heap_lock
+    // (matching the lock taken by prune_heap_pool_locked), a snapshot gives a
+    // consistent view and guards against future code changes.
+    NSArray<id<MTLHeap>> *snap = [pool copy];
     u64 t = 0, u = 0;
-    for (id<MTLHeap> h in pool) { t += h.size; u += h.usedSize; }
+    for (id<MTLHeap> h in snap) { t += h.size; u += h.usedSize; }
     *size = t;
     *used = u;
 }
