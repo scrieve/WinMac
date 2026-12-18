@@ -4,6 +4,9 @@
 # Any switch you set yourself before running this wins over the defaults below.
 [ -n "$1" ] || { echo "usage: $0 <the game's executable>" >&2; exit 2; }
 exe="$1"; shift
+# Log WinMac, macOS, and Mac hardware info up front so early failures (e.g. Wine/prewarm) still identify the host.
+_banner_dir=$(dirname "$0")
+[ -f "$_banner_dir/host-banner.sh" ] && sh "$_banner_dir/host-banner.sh" "$_banner_dir/../.." >&2 || true
 # A macOS path (/Users/...) becomes the Z: drive path Wine gives the same file.
 case "$exe" in /*) exe="Z:$(printf '%s' "$exe" | tr '/' '\\')" ;; esac
 # The BCPack tables file (WINMAC_BCPACK_TABLES, docs/tuning.md) the same way.
@@ -199,7 +202,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_LAZY_RESIDENCY 1
   # Compute dispatches overlap until a direct dispatch changes the pipeline or the title's own barrier, and a single
   # uncounted indirect dispatch runs from the title's arguments with no clamp ahead of it (5 ms less GPU time a frame).
-  # 0 turns each off; WINMAC_METAL_SERIAL_COMPUTE=1 is the old order (`pipeline` showed wrong exposure, 0 a white screen).
+  # 0 turns each off; WINMAC_METAL_SERIAL_COMPUTE=1 is the old order (`pipeline` showed wrong exposure, 0 a white screen
+  # without WINMAC_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90 after the exposure histogram clear).
   # With it WINMAC_METAL_CONCURRENT_RUN has nothing to do.
   d WINMAC_METAL_SERIAL_COMPUTE direct
   d WINMAC_METAL_DIRECT_INDIRECT_COMPUTE 1
@@ -274,6 +278,19 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # other GPUs keep it off unless WINMAC_METALFX_FG_SPACING=1 is set.
   fg_family=$("$(dirname "$0")/../../target/metal/gpu-family" 2> /dev/null) || fg_family=0
   if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
+  # The translator's shorter 16-bit float roundings, the same bits as its default ones. Measured on Apple family 10
+  # only (24 GB M5 Pro, 18 Dec 2026: hardware rays, FSR 4 Lite, 1920x1080, Balanced, frame generation off): GPU time
+  # 30.4 -> 27.6 ms a frame standing still and 43.9 -> 41.2 ms looking at a crowd, no GPU error. On for every family
+  # because the results are the same; families 7 to 9 (M1 to M4) are not measured for speed (#374). The first launch
+  # with it translates every shader again. 0 turns it off.
+  d WINMAC_F16_LEAN 1
+  # 16-bit float sums, products and multiply-adds on the GPU's own binary16 arithmetic. Exact where that rounds once to
+  # nearest even and keeps denormals. Measured on Apple family 10 only (24 GB M5 Pro, 18 Dec 2026, facing a crowd,
+  # per-program GPU timing): the title's matrix-multiply programs 2.19 -> 0.46 ms a frame, all its compute-graph
+  # programs 3.41 -> 1.69 ms, no GPU error, the picture as before. On by default on Apple family 10 only; other
+  # families are not checked and keep it off unless WINMAC_NATIVE_F16=1 is set. The first launch with it translates
+  # every shader again. 0 turns it off.
+  if [ "$fg_family" = 1010 ]; then d WINMAC_NATIVE_F16 1; fi
   d WINMAC_METALFX_FG_PROJECT 1
   d WINMAC_METALFX_FG_EDGE 1
   # A block of title memory is guarded and opened under the lock of its 4 MiB stripe instead of one guard lock held across
