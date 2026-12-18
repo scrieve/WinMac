@@ -2128,14 +2128,53 @@ mod host {
         (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
     ];
 
+    /// `WINMAC_PAD_SWAP=nintendo`: the pad's A sits where an Xbox pad's B does and
+    /// its X where Y does (a Switch-layout pad, a GameSir arriving from Steam Link
+    /// among them). The title's prompts are Xbox-ordered, so the button under a
+    /// prompt's thumb did another button's act. Swapping A with B and X with Y
+    /// before the title sees them puts each act under its prompt.
+    fn swap_layout() -> bool {
+        static SWAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SWAP.get_or_init(|| {
+            let on = std::env::var("WINMAC_PAD_SWAP").is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "nintendo" | "switch" | "1" | "on"
+                )
+            });
+            if on {
+                tracing::info!(
+                    "pad swap: A with B and X with Y, for a Switch-layout pad (WINMAC_PAD_SWAP)"
+                );
+            }
+            on
+        })
+    }
+
+    /// `bits` with the bits at `one` and `two` exchanged.
+    const fn exchanged(bits: u32, one: u32, two: u32) -> u32 {
+        let differ = ((bits >> one) ^ (bits >> two)) & 1;
+        bits ^ (differ << one) ^ (differ << two)
+    }
+
     /// Raw values, no dead zone: titles apply their own.
     pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
         let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
+        let bits = BUTTONS
+            .iter()
+            .filter(|(host, _)| pad.wButtons & host != 0)
+            .fold(0, |all, (_, bit)| all | bit);
+        let bits = if swap_layout() {
+            exchanged(
+                exchanged(bits, A.trailing_zeros(), B.trailing_zeros()),
+                X.trailing_zeros(),
+                Y.trailing_zeros(),
+            )
+        } else {
+            bits
+        };
         PadState {
-            buttons: BUTTONS
-                .iter()
-                .filter(|(host, _)| pad.wButtons & host != 0)
-                .fold(0, |all, (_, bit)| all | bit),
+            buttons: bits,
             left_trigger: f32::from(pad.bLeftTrigger) / 255.0,
             right_trigger: f32::from(pad.bRightTrigger) / 255.0,
             left_x: stick(pad.sThumbLX),

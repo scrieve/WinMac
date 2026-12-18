@@ -76,6 +76,12 @@
 //! Wine's hint (`SDL_hints.c:58`) and keeps a pad switched on afresh out of
 //! that mode (a pad already in it stays there until switched off).
 //!
+//! `WINMAC_PAD_SWAP=nintendo` (also `switch`, `1`, `on`): host pads have A with
+//! B and X with Y exchanged before the title sees them. A pad whose A sits where
+//! an Xbox pad's B does (the GameSir from Steam Link on the phone reports exactly
+//! that: `a:b1,b:b0,x:b7,y:b6`) otherwise does B's act under the prompt showing A.
+//! The title's prompts are Xbox-ordered, so this puts each act under its prompt.
+//!
 //! `WINMAC_ONE_PAD=1`: the title sees one pad that
 //! is always there, the keyboard's stand-in, fed by the keyboard, the scripted
 //! keys and every host pad: the buttons of all, and of each stick axis and
