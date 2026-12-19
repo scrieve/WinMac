@@ -32,6 +32,10 @@ mod mac;
 #[cfg(any(windows, test))]
 #[path = "gameinput_dualsense.rs"]
 mod dualsense;
+// macOS port: a phone's pad over UDP, the GTA6 Stream app (`WINMAC_NET_PAD`).
+#[cfg(any(windows, test))]
+#[path = "gameinput_netpad.rs"]
+mod netpad;
 #[path = "gameinput_prompts.rs"]
 pub mod prompts;
 #[path = "gameinput_sticks.rs"]
@@ -2468,6 +2472,15 @@ mod host {
             let t = now();
             if !host_pads_enabled() {
                 return self.rearm.pad(slot, Some(None), t);
+            }
+            // A phone's pad (GTA6 Stream app) wins slot 0 while its packets are fresh.
+            if slot == 0 && let Some(mut pad) = netpad::snapshot() {
+                static NET_MAPPING: LazyLock<bind::Bindings> = LazyLock::new(bind::load);
+                if !xbox_layout() {
+                    pad.buttons = NET_MAPPING.remap(pad.buttons);
+                }
+                self.watch.pad(slot, Some((pad, 0)), t);
+                return Some(pad);
             }
             if dualsense::enabled() {
                 let before = self.native.connection;
