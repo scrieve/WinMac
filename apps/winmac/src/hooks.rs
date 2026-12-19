@@ -105,6 +105,7 @@ static SCALE_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 static SCALE_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 
 // The getter as it was, then its answer in xmm0 times the scale.
+#[cfg(target_arch = "x86_64")]
 macro_rules! density_hook {
     ($name:ident, $orig:ident, $scale:ident) => {
         #[unsafe(naked)]
@@ -124,11 +125,85 @@ macro_rules! density_hook {
     };
 }
 
+#[cfg(target_arch = "x86_64")]
 density_hook!(crowd_active_hook, ORIG_CROWD_ACTIVE, SCALE_CROWD_ACTIVE);
+#[cfg(target_arch = "x86_64")]
 density_hook!(crowd_hook, ORIG_CROWD, SCALE_CROWD);
+#[cfg(target_arch = "x86_64")]
 density_hook!(crowd_places_hook, ORIG_CROWD_PLACES, SCALE_CROWD);
+#[cfg(target_arch = "x86_64")]
 density_hook!(traffic_hook, ORIG_TRAFFIC, SCALE_TRAFFIC);
+#[cfg(target_arch = "x86_64")]
 density_hook!(traffic_parked_hook, ORIG_TRAFFIC_PARKED, SCALE_TRAFFIC);
+
+#[cfg(target_arch = "x86_64")]
+fn density_hook_addrs() -> [usize; 5] {
+    [
+        crowd_active_hook as *const () as usize,
+        crowd_hook as *const () as usize,
+        crowd_places_hook as *const () as usize,
+        traffic_hook as *const () as usize,
+        traffic_parked_hook as *const () as usize,
+    ]
+}
+
+/// On `arm64ec`, emit 5 tiny x86-64 stubs into executable memory so x86-64
+/// title callers scale `xmm0` without needing x86-64 `#[unsafe(naked)]`.
+#[cfg(not(target_arch = "x86_64"))]
+fn density_hook_addrs() -> [usize; 5] {
+    use std::sync::OnceLock;
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *const core::ffi::c_void, size: usize, ty: u32, prot: u32) -> *mut core::ffi::c_void;
+        fn VirtualProtect(addr: *const core::ffi::c_void, size: usize, prot: u32, old: *mut u32) -> i32;
+    }
+
+    const STRIDE: usize = 64;
+    static SLAB: OnceLock<usize> = OnceLock::new();
+    let base = *SLAB.get_or_init(|| {
+        let pairs: [(&AtomicUsize, &std::sync::atomic::AtomicU32); 5] = [
+            (&ORIG_CROWD_ACTIVE, &SCALE_CROWD_ACTIVE),
+            (&ORIG_CROWD, &SCALE_CROWD),
+            (&ORIG_CROWD_PLACES, &SCALE_CROWD),
+            (&ORIG_TRAFFIC, &SCALE_TRAFFIC),
+            (&ORIG_TRAFFIC_PARKED, &SCALE_TRAFFIC),
+        ];
+        let size = pairs.len() * STRIDE;
+        // SAFETY: allocates a private slab for 5 64-byte x86-64 stubs.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                as *mut u8;
+            assert!(!mem.is_null(), "VirtualAlloc failed for density hook stubs");
+            for (i, &(orig, scale)) in pairs.iter().enumerate() {
+                let mut stub = [0xCCu8; STRIDE];
+                // pushfq; sub rsp, 0x20
+                stub[0..5].copy_from_slice(&[0x9C, 0x48, 0x83, 0xEC, 0x20]);
+                // mov rax, imm64(&orig); call qword ptr [rax]
+                stub[5..7].copy_from_slice(&[0x48, 0xB8]);
+                stub[7..15].copy_from_slice(&((orig as *const AtomicUsize) as u64).to_le_bytes());
+                stub[15..17].copy_from_slice(&[0xFF, 0x10]);
+                // mov rax, imm64(&scale); mulss xmm0, dword ptr [rax]
+                stub[17..19].copy_from_slice(&[0x48, 0xB8]);
+                stub[19..27].copy_from_slice(
+                    &((scale as *const std::sync::atomic::AtomicU32) as u64).to_le_bytes(),
+                );
+                stub[27..31].copy_from_slice(&[0xF3, 0x0F, 0x59, 0x00]);
+                // add rsp, 0x20; popfq; ret
+                stub[31..37].copy_from_slice(&[0x48, 0x83, 0xC4, 0x20, 0x9D, 0xC3]);
+                std::ptr::copy_nonoverlapping(stub.as_ptr(), mem.add(i * STRIDE), STRIDE);
+            }
+            let mut old = 0;
+            VirtualProtect(mem.cast(), size, PAGE_EXECUTE_READ, &mut old);
+            mem as usize
+        }
+    });
+    [base, base + STRIDE, base + 2 * STRIDE, base + 3 * STRIDE, base + 4 * STRIDE]
+}
 
 type TitleHook<'a> = (&'a str, &'a winmac_game::hooks::Function, usize, &'a AtomicUsize);
 
@@ -175,14 +250,15 @@ pub fn population(base: usize) {
         tracing::warn!("hook: none in the table (the density getters): WINMAC_CROWD_DENSITY and WINMAC_TRAFFIC_DENSITY do nothing");
         return;
     };
+    let [h_crowd_active, h_crowd, h_crowd_places, h_traffic, h_traffic_parked] = density_hook_addrs();
     let crowd: [TitleHook; 3] = [
-        ("the crowd's active share", &p.crowd_active, crowd_active_hook as *const () as usize, &ORIG_CROWD_ACTIVE),
-        ("the crowd density", &p.crowd, crowd_hook as *const () as usize, &ORIG_CROWD),
-        ("the crowd density at set places", &p.crowd_places, crowd_places_hook as *const () as usize, &ORIG_CROWD_PLACES),
+        ("the crowd's active share", &p.crowd_active, h_crowd_active, &ORIG_CROWD_ACTIVE),
+        ("the crowd density", &p.crowd, h_crowd, &ORIG_CROWD),
+        ("the crowd density at set places", &p.crowd_places, h_crowd_places, &ORIG_CROWD_PLACES),
     ];
     let traffic: [TitleHook; 2] = [
-        ("the traffic density", &p.traffic, traffic_hook as *const () as usize, &ORIG_TRAFFIC),
-        ("the parked traffic density", &p.traffic_parked, traffic_parked_hook as *const () as usize, &ORIG_TRAFFIC_PARKED),
+        ("the traffic density", &p.traffic, h_traffic, &ORIG_TRAFFIC),
+        ("the parked traffic density", &p.traffic_parked, h_traffic_parked, &ORIG_TRAFFIC_PARKED),
     ];
     let crowd_ok = crowd_asked && group_matches(base, &crowd) && place_group(base, &crowd);
     let traffic_ok = traffic_asked && group_matches(base, &traffic) && place_group(base, &traffic);
@@ -343,6 +419,7 @@ unsafe extern "system" fn overlaps(entries: *const [u64; 3], lists: *const *cons
 
 // Entered in place of the loop's first two instructions, in the title's frame: rax is the entry,
 // r13 the count, r15 the entries, edx the answers so far, [rbp+0x10] the lists, [rbp+0x18] the answers.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 extern "C" fn overlap_hook() {
     core::arch::naked_asm!(
@@ -367,6 +444,14 @@ extern "C" fn overlap_hook() {
     )
 }
 
+// The hook is x86-64 code entered from the title's own: under ARM64EC it is left out and the title's
+// loop runs as it is.
+#[cfg(not(target_arch = "x86_64"))]
+fn install_overlaps(_base: usize) -> bool {
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
 fn install_overlaps(base: usize) -> bool {
     // SAFETY: `resize_matches` checked that the image reaches past this code.
     if unsafe { std::slice::from_raw_parts((base + OVERLAP_LOOP) as *const u8, OVERLAP_CODE.len()) } != OVERLAP_CODE {
@@ -454,6 +539,7 @@ extern "C" fn first_person_selecting() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 extern "C" fn first_person_select() {
     core::arch::naked_asm!(
@@ -494,6 +580,85 @@ extern "C" fn first_person_select() {
     )
 }
 
+#[cfg(target_arch = "x86_64")]
+fn first_person_select_addr() -> usize {
+    first_person_select as *const () as usize
+}
+
+/// Encodes a register-, XMM-, and flag-preserving x86-64 detour stub that calls
+/// `selecting` and tail-jumps to `*original_slot` via a reserved stack slot.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+fn encode_first_person_stub(selecting: usize, original_slot: usize) -> Vec<u8> {
+    let mut c = Vec::with_capacity(128);
+    // Reserve jump-target slot above saved flags/registers (does not modify flags),
+    // then push flags + volatile GPRs. 9 pushes (72 B) from rsp % 16 == 8 -> 0 mod 16.
+    c.extend([
+        0x50, // push rax (reserved target slot)
+        0x9C, // pushfq
+        0x50, 0x51, 0x52, // push rax, rcx, rdx
+        0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, // push r8..r11
+    ]);
+    // 0x20 Win64 shadow space + 6 * 16 B for xmm0..xmm5 (keeps rsp % 16 == 0).
+    c.extend([0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00]); // sub rsp, 0x80
+    for x in 0..6u8 {
+        c.extend([0x0F, 0x11, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]); // movups [rsp+..], xmmN
+    }
+    c.extend([0x48, 0xB8]); // mov rax, imm64(selecting)
+    c.extend((selecting as u64).to_le_bytes());
+    c.extend([0xFF, 0xD0]); // call rax
+    for x in 0..6u8 {
+        c.extend([0x0F, 0x10, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]); // movups xmmN, [rsp+..]
+    }
+    c.extend([0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00]); // add rsp, 0x80
+    // Load *original_slot into the reserved target slot at [rsp + 0x40] (above r11..rax + rflags).
+    c.extend([0x48, 0xB8]); // mov rax, imm64(original_slot)
+    c.extend((original_slot as u64).to_le_bytes());
+    c.extend([0x48, 0x8B, 0x00]); // mov rax, [rax]
+    c.extend([0x48, 0x89, 0x44, 0x24, 0x40]); // mov [rsp + 0x40], rax
+    c.extend([
+        0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, // pop r11..r8
+        0x5A, 0x59, 0x58, // pop rdx, rcx, rax
+        0x9D, // popfq
+        0xC3, // ret (pops *original_slot into rip, preserving all regs and flags)
+    ]);
+    c
+}
+
+/// On `arm64ec`, emit the x86-64 camera-selector stub into executable memory so
+/// the emulated x86-64 title preserves all registers/XMM/flags across `first_person_selecting`.
+#[cfg(not(target_arch = "x86_64"))]
+fn first_person_select_addr() -> usize {
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *const core::ffi::c_void, size: usize, ty: u32, prot: u32) -> *mut core::ffi::c_void;
+        fn VirtualProtect(addr: *const core::ffi::c_void, size: usize, prot: u32, old: *mut u32) -> i32;
+        fn FlushInstructionCache(process: *mut core::ffi::c_void, base: *const core::ffi::c_void, size: usize) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    }
+
+    static STUB: OnceLock<usize> = OnceLock::new();
+    *STUB.get_or_init(|| {
+        let code = encode_first_person_stub(
+            first_person_selecting as *const () as usize,
+            (&FIRST_PERSON_SELECT as *const AtomicUsize) as usize,
+        );
+        // SAFETY: allocates a private executable page for the camera-selector stub.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!mem.is_null(), "VirtualAlloc failed for first_person_select stub");
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem, code.len());
+            let mut old = 0;
+            VirtualProtect(mem.cast(), 4096, PAGE_EXECUTE_READ, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), mem.cast(), code.len());
+            mem as usize
+        }
+    })
+}
+
 /// Detours the title's camera selector in the image at `base`, enabling the
 /// `first_person` option (F10 menu or F7) and the first-person FOV hook.
 pub fn first_person(base: usize) {
@@ -515,7 +680,7 @@ pub fn first_person(base: usize) {
             base + f.rva,
             f.entry,
             f.rip_relative,
-            first_person_select as *const () as usize,
+            first_person_select_addr(),
             &FIRST_PERSON_SELECT,
         )
     } {
@@ -588,7 +753,7 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
 
 /// Detours `frame_settings_mgr_apply` and `frame_settings_mgr_needs_update`
 /// so motion blur settings (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`)
-/// reach the title both at startup and live from F10.
+/// and the frame-rate limit (`frame_rate`) reach the title both at startup and live from F10.
 pub fn title_settings(base: usize) {
     let Some(m) = winmac_game::hooks::hooks().settings.as_ref() else {
         return;
@@ -803,4 +968,25 @@ fn render_percent_is_bounded_and_grid_aligned() {
         let p = render_percent(mode).unwrap();
         assert_eq!((scaled_side(1920, p), scaled_side(1080, p)), expected);
     }
+}
+
+#[test]
+fn first_person_stub_preserves_regs_and_embeds_targets() {
+    let selecting = 0x1122_3344_5566_7788usize;
+    let original = 0x8877_6655_4433_2211usize;
+    let stub = encode_first_person_stub(selecting, original);
+    // Prologue: push rax; pushfq; push rax..r11; sub rsp, 0x80
+    assert_eq!(&stub[..20], &[
+        0x50, 0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,
+        0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00,
+    ]);
+    // Embedded selecting target before `call rax` (0xFF 0xD0)
+    assert!(stub.windows(10).any(|w| w[..8] == (selecting as u64).to_le_bytes() && w[8..] == [0xFF, 0xD0]));
+    // Embedded original_slot target before `mov rax, [rax]; mov [rsp+0x40], rax`
+    assert!(stub.windows(16).any(|w| {
+        w[..8] == (original as u64).to_le_bytes()
+            && w[8..] == [0x48, 0x8B, 0x00, 0x48, 0x89, 0x44, 0x24, 0x40]
+    }));
+    // Epilogue: pop r11..r8, rdx, rcx, rax, popfq, ret
+    assert!(stub.ends_with(&[0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D, 0xC3]));
 }
