@@ -2397,6 +2397,7 @@ static id<MTLTexture> stream_target(NSUInteger width, NSUInteger height)
     }
     return stream_tex[stream_next];
 }
+#include "stream-made-frame.h"
 
 static void mfx_prewarm(void);
 static NTSTATUS present(void *p)
@@ -2784,6 +2785,7 @@ static NTSTATUS present(void *p)
                                 draw_panels(ienc, iviewport);
                                 [ienc updateFence:fence afterStages:MTLRenderStageFragment];
                                 [ienc endEncoding];
+                                stream_publish_made(itarget, cb_interp, pipeline, a->frame * 2);
 
                                 [fg_retain addObject:fg];
                                 u64 pace_id = before_fg ? a->frame : 0;
@@ -2979,17 +2981,16 @@ static NTSTATUS present(void *p)
                 fprintf(stderr, "frame capture unavailable: check output directory, existing frame, plane and texture formats\n");
         }
         if (stream_published >= 0) {
-            u64 stream_frame = a->frame;
+            u64 stream_frame = a->frame * 2 + 1;
             int stream_slot = stream_published;
             [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 if (done.status != MTLCommandBufferStatusCompleted || !stream_hdr) return;
                 IOSurfaceRef surface = stream_surface[stream_slot];
                 if (!surface) return;
-                stream_hdr->id = IOSurfaceGetID(surface);
                 stream_hdr->width = (uint32_t)stream_width;
                 stream_hdr->height = (uint32_t)stream_height;
                 stream_hdr->pixel_format = 0x42475241;
-                __atomic_store_n(&stream_hdr->frame, stream_frame, __ATOMIC_RELEASE);
+                stream_ring_put(IOSurfaceGetID(surface), stream_frame);
             }];
         }
         int lv_frame = frame_levels_on() && pipeline && plane;
