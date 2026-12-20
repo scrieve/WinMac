@@ -19,6 +19,27 @@ static NTSTATUS make_layer(void *p)
             SAY(a->err, "winemac's macdrv_functions not found");
             return 0;
         }
+        // WINMAC_HEADLESS: hwnd 0 asks for an off-screen layer. No window is
+        // made; the picture is presented to this layer and the stream host
+        // reads the shared surface (WINMAC_STREAM_SURFACE) only.
+        if (!layer && a->hwnd == 0) {
+            macdrv->on_main_thread(^{
+                CAMetalLayer *made = [CAMetalLayer layer];
+                made.device = device;
+                made.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                made.displaySyncEnabled = NO;
+                made.drawableSize = CGSizeMake(64, 64);
+                layer = made;
+            });
+            if (!layer) {
+                SAY(a->err, "no off-screen Metal layer");
+                return 0;
+            }
+            a->width = 64;
+            a->height = 64;
+            a->ok = 1;
+            return 0;
+        }
         if (!layer) {
             void *data = macdrv->get_win_data((void *)a->hwnd);
             if (!data) {

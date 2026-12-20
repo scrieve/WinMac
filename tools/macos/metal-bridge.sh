@@ -148,6 +148,7 @@ cat > "$bridge_src" <<'OBJC'
 #include "tools/metal/fg-projection/projected.h"
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <IOSurface/IOSurface.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -2315,6 +2316,88 @@ static BOOL fg_drawable_fallback(void)
     return enabled;
 }
 
+// WINMAC_STREAM_SURFACE=<file>: the title's picture (its output plane, at the
+// plane's own size) is drawn into a pair of shared IOSurfaces; the header file
+// names the surface that holds the latest complete frame and counts frames.
+// The stream host looks that surface up by its ID and encodes it: raw game
+// output, no window and no screen capture.
+struct stream_header {
+    uint32_t magic, version, id, width, height, pixel_format;
+    uint64_t frame;
+};
+static int stream_on = -1;
+static struct stream_header *stream_hdr;
+static IOSurfaceRef stream_surface[2];
+static id<MTLTexture> stream_tex[2];
+static int stream_next;
+
+static int stream_enabled(void)
+{
+    if (stream_on < 0) {
+        stream_on = 0;
+        const char *path = getenv("WINMAC_STREAM_SURFACE");
+        if (path && *path) {
+            int fd = open(path, O_RDWR | O_CREAT, 0600);
+            if (fd >= 0 && ftruncate(fd, 4096) == 0) {
+                void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (m != MAP_FAILED) {
+                    stream_hdr = m;
+                    stream_hdr->magic = 0x4d525453;   // "STRM"
+                    stream_hdr->version = 1;
+                    stream_on = 1;
+                }
+            }
+            if (fd >= 0) close(fd);
+        }
+    }
+    return stream_on;
+}
+
+// The texture the next frame goes to. Both surfaces are made again when the
+// picture's size changes.
+static id<MTLTexture> stream_target(NSUInteger width, NSUInteger height)
+{
+    if (stream_tex[0] && (stream_tex[0].width != width || stream_tex[0].height != height)) {
+        stream_tex[0] = nil;
+        stream_tex[1] = nil;
+        for (int i = 0; i < 2; i++) {
+            if (stream_surface[i]) { CFRelease(stream_surface[i]); stream_surface[i] = NULL; }
+        }
+    }
+    if (!stream_tex[0]) {
+        NSDictionary *props = @{
+            (id)kIOSurfaceWidth: @(width),
+            (id)kIOSurfaceHeight: @(height),
+            (id)kIOSurfaceBytesPerElement: @(4),
+            (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241),   // 'BGRA'
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            // Named in the registry so the stream host can look it up by ID.
+            (id)kIOSurfaceIsGlobal: @YES,
+#pragma clang diagnostic pop
+        };
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:width height:height mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        for (int i = 0; i < 2; i++) {
+            stream_surface[i] = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+            stream_tex[i] = stream_surface[i] ? [device newTextureWithDescriptor:td iosurface:stream_surface[i] plane:0] : nil;
+            if (!stream_tex[i]) {
+                fprintf(stderr, "winmac_metal: stream surface unavailable (%lux%lu)\n",
+                        (unsigned long)width, (unsigned long)height);
+                for (int j = i; j >= 0; j--) {
+                    stream_tex[j] = nil;
+                    if (stream_surface[j]) { CFRelease(stream_surface[j]); stream_surface[j] = NULL; }
+                }
+                return nil;
+            }
+        }
+        stream_next = 0;
+    }
+    return stream_tex[stream_next];
+}
+
 static void mfx_prewarm(void);
 static NTSTATUS present(void *p)
 {
@@ -2848,6 +2931,35 @@ static NTSTATUS present(void *p)
         draw_panels(encoder, viewport);
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
+        // WINMAC_STREAM_SURFACE: the same picture at its own size into the
+        // shared surface the stream host reads.
+        int stream_published = -1;
+        NSUInteger stream_width = 0, stream_height = 0;
+        if (plane && pipeline && stream_enabled()) {
+            id<MTLTexture> stream_dst = stream_target(plane.width, plane.height);
+            if (stream_dst) {
+                MTLRenderPassDescriptor *stream_pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                stream_pass.colorAttachments[0].texture = stream_dst;
+                stream_pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                stream_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> stream_enc = [commands renderCommandEncoderWithDescriptor:stream_pass];
+                [stream_enc setViewport:(MTLViewport){0, 0, (double)plane.width, (double)plane.height, 0, 1}];
+                [stream_enc waitForFence:fence beforeStages:MTLRenderStageFragment];
+                [stream_enc setRenderPipelineState:pipeline];
+                [stream_enc setFragmentTexture:plane atIndex:0];
+                [stream_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                if (a->overlay && overlay_pipeline) {
+                    [stream_enc setRenderPipelineState:overlay_pipeline];
+                    [stream_enc setFragmentTexture:OBJ(a->overlay) atIndex:0];
+                    [stream_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
+                [stream_enc endEncoding];
+                stream_published = stream_next;
+                stream_width = plane.width;
+                stream_height = plane.height;
+                stream_next ^= 1;
+            }
+        }
         if (replay_request(a->frame)) {
             const char *folder = getenv("WINMAC_FRAME_DIR");
             NSString *path = folder && *folder ? [NSString stringWithFormat:@"%s/frame-%llu.wmf1", folder, a->frame] : nil;
@@ -2865,6 +2977,20 @@ static NTSTATUS present(void *p)
                     linear, fit, linear ? present_linear_pipeline : pipeline,
                     replayGuard && !scaled ? fg_guard_pipeline : nil, fence, NO))
                 fprintf(stderr, "frame capture unavailable: check output directory, existing frame, plane and texture formats\n");
+        }
+        if (stream_published >= 0) {
+            u64 stream_frame = a->frame;
+            int stream_slot = stream_published;
+            [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                if (done.status != MTLCommandBufferStatusCompleted || !stream_hdr) return;
+                IOSurfaceRef surface = stream_surface[stream_slot];
+                if (!surface) return;
+                stream_hdr->id = IOSurfaceGetID(surface);
+                stream_hdr->width = (uint32_t)stream_width;
+                stream_hdr->height = (uint32_t)stream_height;
+                stream_hdr->pixel_format = 0x42475241;
+                __atomic_store_n(&stream_hdr->frame, stream_frame, __ATOMIC_RELEASE);
+            }];
         }
         int lv_frame = frame_levels_on() && pipeline && plane;
         if (lv_frame) frame_levels(commands, plane);
@@ -9294,7 +9420,7 @@ OBJC
     -iquote "$(dirname "$0")/../metal/bridge" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so_tmp" \
     -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
-    -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
+    -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface
 codesign -s "${WINE_SIGNING_IDENTITY:--}" -f "$so_tmp" 2>/dev/null || codesign -s - -f "$so_tmp" 2>/dev/null
 nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
 mv -f "$so_tmp" "$so"
@@ -9305,7 +9431,7 @@ if [ "$clang_arch" = x86_64 ]; then
         -iquote "$(dirname "$0")/../metal/bridge" \
         -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.dylib -o "$dylib" \
         -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
-        -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
+        -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface
     codesign -s - -f "$dylib" 2>/dev/null
     nm -gU "$dylib" | grep -q ___wine_unix_call_funcs || { echo "$dylib: no __wine_unix_call_funcs" >&2; exit 1; }
 else

@@ -1357,16 +1357,21 @@ impl Metal {
             return false;
         }
         let (width, height) = size.unwrap_or((1280, 720));
-        let hwnd = match crate::host::title_window() {
-            Some(hwnd) => hwnd,
-            None => match crate::host::window(width, height) {
-                Ok(hwnd) => hwnd,
-                Err(e) => {
-                    p.failures = TRIES;
-                    tracing::error!(error = %e, "metal: no window to present to");
-                    return false;
-                }
-            },
+        // WINMAC_HEADLESS: no window; the bridge makes an off-screen layer.
+        let hwnd = if crate::host::headless() {
+            windows::Win32::Foundation::HWND(std::ptr::null_mut())
+        } else {
+            match crate::host::title_window() {
+                Some(hwnd) => hwnd,
+                None => match crate::host::window(width, height) {
+                    Ok(hwnd) => hwnd,
+                    Err(e) => {
+                        p.failures = TRIES;
+                        tracing::error!(error = %e, "metal: no window to present to");
+                        return false;
+                    }
+                },
+            }
         };
         let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: 0, height: 0, err: [0; 128] };
         // SAFETY: the entry's struct.
@@ -1377,7 +1382,11 @@ impl Metal {
             tracing::warn!(tries = p.failures, "metal: no layer on the window yet: {}", bridge::text(&args.err));
             return false;
         }
-        tracing::info!(width = args.width, height = args.height, "metal: presenting through the window's Metal layer");
+        if crate::host::headless() {
+            tracing::info!(width = args.width, height = args.height, "metal: presenting to an off-screen layer (WINMAC_HEADLESS)");
+        } else {
+            tracing::info!(width = args.width, height = args.height, "metal: presenting through the window's Metal layer");
+        }
         p.window = Some(hwnd.0 as usize);
         true
     }

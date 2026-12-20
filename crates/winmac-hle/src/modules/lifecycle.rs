@@ -271,6 +271,10 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
     if title.is_null() {
         return;
     }
+    // WINMAC_HEADLESS: nothing is shown; the picture goes to the stream.
+    if winmac_gpu::headless() {
+        return;
+    }
     let (x, y, width, height) = if secondary_asked() {
         let Some(area) = secondary_work_area() else {
             tracing::error!(

@@ -64,6 +64,18 @@ pub fn window_title() -> &'static str {
     TITLE.get_or_init(|| title_with(std::env::var("WINMAC_REVISION").ok().as_deref()))
 }
 
+/// `WINMAC_HEADLESS=1`: no window is shown; see [`host::headless`].
+pub fn headless() -> bool {
+    #[cfg(windows)]
+    {
+        host::headless()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("WINMAC_HEADLESS").is_some_and(|v| v != "0" && !v.is_empty())
+    }
+}
+
 fn title_with(revision: Option<&str>) -> String {
     let name = concat!("WinMac v", env!("CARGO_PKG_VERSION"));
     match revision.map(str::trim) {

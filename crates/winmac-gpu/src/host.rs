@@ -6998,6 +6998,16 @@ impl Host {
     }
 }
 
+/// `WINMAC_HEADLESS=1`: no window is shown. The bridge presents to an
+/// off-screen Metal layer and the picture goes only to the stream surface
+/// (`WINMAC_STREAM_SURFACE`).
+pub(crate) fn headless() -> bool {
+    static HEADLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HEADLESS.get_or_init(|| {
+        std::env::var_os("WINMAC_HEADLESS").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
 pub(crate) fn title_window() -> Option<HWND> {
