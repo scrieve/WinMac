@@ -38,6 +38,34 @@ static dispatch_semaphore_t mtl4_pres_sem[MTL4_PRES_RING];
 static id<MTLBuffer> mtl4_pres_ubuf[MTL4_PRES_RING];
 static u64 mtl4_pres_idx = 0;
 
+// WINMAC_STREAM_SURFACE on the Metal 4 path: a copy of `tex` into the next stream surface, encoded on
+// `cb` before it ends, published from the commit's feedback handler. Made frames are numbered 2n and
+// drawn frames 2n+1, as on the Metal 3 path.
+static int stream_mtl4_copy(id<MTL4CommandBuffer> cb, id<MTLTexture> tex)
+{
+    if (!cb || !tex || !stream_enabled()) return -1;
+    id<MTLTexture> dst = stream_target(tex.width, tex.height);
+    if (!dst) return -1;
+    id<MTL4ComputeCommandEncoder> cenc = [cb computeCommandEncoder];
+    [cenc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [cenc copyFromTexture:tex toTexture:dst];
+    [cenc endEncoding];
+    int slot = stream_next;
+    stream_next ^= 1;
+    return slot;
+}
+
+static void stream_mtl4_done(int slot, uint64_t frame_seq, uint32_t w, uint32_t h)
+{
+    if (slot < 0 || !stream_hdr) return;
+    IOSurfaceRef surface = stream_surface[slot & 1];
+    if (!surface) return;
+    stream_hdr->width = w;
+    stream_hdr->height = h;
+    stream_hdr->pixel_format = 0x42475241;
+    stream_ring_put(IOSurfaceGetID(surface), frame_seq);
+}
+
 static __strong id mtl4_at_pres_v;
 static __strong id mtl4_at_pres_f;
 static __strong id mtl4_at_pres_c;
@@ -1107,6 +1135,8 @@ static BOOL present_mtl4_body_impl(
             mtl4_disp_fence_armed = 1;
         }
         [ienc endEncoding];
+        int stream_slot = stream_mtl4_copy(cb_i4, itarget);
+        uint32_t stream_w = (uint32_t)itarget.width, stream_h = (uint32_t)itarget.height;
         [cb_i4 endCommandBuffer];
 
         dispatch_semaphore_t isem = mtl4_pres_sem[disp_ip_slot];
@@ -1117,6 +1147,8 @@ static BOOL present_mtl4_body_impl(
             if (fb.error) {
                 if (error_word) atomic_fetch_add(error_word, 1);
                 mtl4_note_fault_gen("present_fg_disp", frame_id, idisp_gen, fb.error);
+            } else {
+                stream_mtl4_done(stream_slot, (uint64_t)frame_id * 2, stream_w, stream_h);
             }
             dispatch_semaphore_signal(isem);
         }];
@@ -1235,6 +1267,8 @@ static BOOL present_mtl4_body_impl(
         mtl4_disp_fence_armed = 1;
     }
     [renc endEncoding];
+    int rstream_slot = stream_mtl4_copy(cb_r4, target);
+    uint32_t rstream_w = (uint32_t)target.width, rstream_h = (uint32_t)target.height;
 
     os_unfair_lock_lock(&residency_lock);
     drain_pending_residency();
@@ -1250,6 +1284,8 @@ static BOOL present_mtl4_body_impl(
         if (fb.error) {
             if (error_word) atomic_fetch_add(error_word, 1);
             mtl4_note_fault_gen("present_real", frame_id, rdisp_gen, fb.error);
+        } else {
+            stream_mtl4_done(rstream_slot, (uint64_t)frame_id * 2 + 1, rstream_w, rstream_h);
         }
         dispatch_semaphore_signal(rsem);
     }];
