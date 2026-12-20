@@ -41,15 +41,27 @@ static u64 mtl4_pres_idx = 0;
 // WINMAC_STREAM_SURFACE on the Metal 4 path: a copy of `tex` into the next stream surface, encoded on
 // `cb` before it ends, published from the commit's feedback handler. Made frames are numbered 2n and
 // drawn frames 2n+1, as on the Metal 3 path.
-static int stream_mtl4_copy(id<MTL4CommandBuffer> cb, id<MTLTexture> tex)
+static int stream_mtl4_copy(id<MTL4CommandBuffer> cb, id<MTLTexture> tex,
+                            id<MTLRenderPipelineState> pipeline,
+                            id<MTL4ArgumentTable> at_v, id<MTL4ArgumentTable> at_f)
 {
-    if (!cb || !tex || !stream_enabled()) return -1;
+    if (!cb || !tex || !pipeline || !stream_enabled()) return -1;
     id<MTLTexture> dst = stream_target(tex.width, tex.height);
     if (!dst) return -1;
-    id<MTL4ComputeCommandEncoder> cenc = [cb computeCommandEncoder];
-    [cenc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-    [cenc copyFromTexture:tex toTexture:dst];
-    [cenc endEncoding];
+    make_resident(dst);
+    MTL4RenderPassDescriptor *spass = [MTL4RenderPassDescriptor new];
+    spass.colorAttachments[0].texture = dst;
+    spass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    spass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> senc = [cb renderCommandEncoderWithDescriptor:spass];
+    [senc setViewport:(MTLViewport){0, 0, (double)tex.width, (double)tex.height, 0, 1}];
+    [senc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+    [senc setArgumentTable:at_v atStages:MTLRenderStageVertex];
+    [senc setArgumentTable:at_f atStages:MTLRenderStageFragment];
+    [at_f setTexture:tex.gpuResourceID atIndex:0];
+    [senc setRenderPipelineState:pipeline];
+    [senc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [senc endEncoding];
     int slot = stream_next;
     stream_next ^= 1;
     return slot;
@@ -1135,7 +1147,7 @@ static BOOL present_mtl4_body_impl(
             mtl4_disp_fence_armed = 1;
         }
         [ienc endEncoding];
-        int stream_slot = stream_mtl4_copy(cb_i4, itarget);
+        int stream_slot = stream_mtl4_copy(cb_i4, itarget, (filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline, at_v, at_f);
         uint32_t stream_w = (uint32_t)itarget.width, stream_h = (uint32_t)itarget.height;
         [cb_i4 endCommandBuffer];
 
@@ -1267,7 +1279,7 @@ static BOOL present_mtl4_body_impl(
         mtl4_disp_fence_armed = 1;
     }
     [renc endEncoding];
-    int rstream_slot = stream_mtl4_copy(cb_r4, target);
+    int rstream_slot = stream_mtl4_copy(cb_r4, target, (filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline, at_v, at_f);
     uint32_t rstream_w = (uint32_t)target.width, rstream_h = (uint32_t)target.height;
 
     os_unfair_lock_lock(&residency_lock);

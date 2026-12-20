@@ -43,6 +43,9 @@ static NTSTATUS make_layer(void *p) {
         CAMetalLayer *made = [CAMetalLayer layer];
         made.device = device;
         made.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        // The stream surface reads the drawable's texture (Metal 4 copy), which
+        // needs a texture that is not render-target only.
+        made.framebufferOnly = NO;
         made.displaySyncEnabled = NO;
         made.drawableSize = CGSizeMake(dw, dh);
         layer = made;
