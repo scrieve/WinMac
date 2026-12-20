@@ -134,7 +134,7 @@ struct fps_hud_uniform {
   float bar_frac, bar_w;
   uint8_t chars[128];
 };
-static id<MTLRenderPipelineState> fg_guard_pipeline, fg_edge_pipeline;
+static id<MTLRenderPipelineState> fg_guard_pipeline, fg_edge_pipeline, fg_guard_split_pipeline, fg_edge_split_pipeline;
 static NSString *const PRESENT_SOURCE =
     @
     "#include <metal_stdlib>\n"
@@ -170,79 +170,107 @@ static NSString *const PRESENT_SOURCE =
      "smoothstep(0.02f, 0.08f, error);\n"
      "    return mix(m, center, agree * reject * (1.0f - highlight));\n"
      "}\n"
-     "fragment float4 fg_guard_fragment(V v [[stage_in]], texture2d<float> mid "
-     "[[texture(0)]],\n"
-     "    texture2d<float> prev [[texture(1)]], texture2d<float> curr "
-     "[[texture(2)]],\n"
-     "    constant uint &linear [[buffer(0)]]) {\n"
-     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
-     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-     "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : "
-     "mid.sample(point, v.uv).rgb;\n"
-     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : "
-     "prev.sample(point, v.uv).rgb;\n"
-     "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : "
-     "curr.sample(point, v.uv).rgb;\n"
-     "    return float4(guard_color(m, a, b), 1);\n"
-     "}\n"
-     "fragment float4 fg_edge_fragment(V v [[stage_in]], texture2d<float> mid "
-     "[[texture(0)]],\n"
-     "    texture2d<float> prev [[texture(1)]], texture2d<float> curr "
-     "[[texture(2)]],\n"
-     "    texture2d<float, access::read> motion [[texture(3)]], "
-     "texture2d<float, access::read> depth [[texture(4)]],\n"
-     "    constant uint &linear [[buffer(0)]], constant float4 &params "
-     "[[buffer(1)]]) {\n"
-     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
-     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-     "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : "
-     "mid.sample(point, v.uv).rgb;\n"
-     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : "
-     "prev.sample(point, v.uv).rgb;\n"
-     "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : "
-     "curr.sample(point, v.uv).rgb;\n"
-     "    float3 guarded = guard_color(m, a, b);\n"
-     "    // A slow foreground silhouette can pick up road pixels even when\n"
-     "    // the two rendered colours disagree because the camera is bobbing.\n"
-     "    float3 difference = abs(guarded - b);\n"
-     "    if (max(max(difference.r, difference.g), difference.b) < 0.025f) "
-     "return float4(guarded, 1);\n"
-     "    int2 size = int2(motion.get_width(), motion.get_height());\n"
-     "    int2 p = clamp(int2(v.uv * float2(size)), int2(0), size - 1);\n"
-     "    float2 velocity = motion.read(uint2(p)).xy * params.xy;\n"
-     "    float speed = length(velocity);\n"
-     "    float z = depth.read(uint2(p)).r;\n"
-     "    float nearZ = params.z > 0 ? z : 1.0f - z;\n"
-     "    if (!isfinite(speed) || speed >= 8.0f || nearZ <= 0.0f) return "
-     "float4(guarded, 1);\n"
-     "    // Require a depth step and a large velocity jump at the same edge.\n"
-     "    // This also works on side views, with either depth convention.\n"
-     "    constexpr int2 taps[] = { int2(0,3), int2(0,-3), int2(3,0), "
-     "int2(-3,0),\n"
-     "                              int2(0,8), int2(0,-8), int2(8,0), "
-     "int2(-8,0) };\n"
-     "    float edge = 0;\n"
-     "    for (uint i = 0; i < 8; ++i) {\n"
-     "        uint2 q = uint2(clamp(p + taps[i], int2(0), size - 1));\n"
-     "        float other = depth.read(q).r;\n"
-     "        other = params.z > 0 ? other : 1.0f - other;\n"
-     "        float2 mv = motion.read(q).xy * params.xy;\n"
-     "        float jump = length(mv - velocity);\n"
-     "        if (other < nearZ * 0.93f && length(mv) > speed + 6.0f)\n"
-     "            edge = max(edge, smoothstep(6.0f, 14.0f, jump));\n"
-     "    }\n"
-     "    if (edge <= 0) return float4(guarded, 1);\n"
-     "    // Reconstruct the foreground halfway along its own motion. Refuse\n"
-     "    // the correction where the two reprojected samples do not agree.\n"
-     "    float2 delta = velocity * 0.5f / float2(size);\n"
-     "    float3 now = curr.sample(bilinear, v.uv - delta).rgb;\n"
-     "    float3 old = prev.sample(bilinear, v.uv + delta).rgb;\n"
-     "    float confidence = 1.0f - smoothstep(0.06f, 0.18f, length(now - "
-     "old));\n"
-     "    float weight = edge * confidence * (1.0f - smoothstep(4.0f, 8.0f, "
-     "speed));\n"
-     "    return float4(mix(guarded, (now + old) * 0.5f, weight), 1);\n"
-     "}\n"
+    "inline bool is_ui_pixel(texture2d<float> ui, texture2d<float> curr, float2 uv, bool expand) {\n"
+    "    int2 sz = int2(curr.get_width(), curr.get_height());\n"
+    "    int2 p = clamp(int2(uv * float2(sz)), int2(0), sz - 1);\n"
+    "    float3 d0 = abs(ui.read(uint2(p)).rgb - curr.read(uint2(p)).rgb);\n"
+    "    if (max(max(d0.r, d0.g), d0.b) > 0.002f) return true;\n"
+    "    if (!expand) return false;\n"
+    "    for (int dy = -1; dy <= 1; ++dy) {\n"
+    "        for (int dx = -1; dx <= 1; ++dx) {\n"
+    "            if (dx == 0 && dy == 0) continue;\n"
+    "            uint2 q = uint2(clamp(p + int2(dx, dy), int2(0), sz - 1));\n"
+    "            float3 dn = abs(ui.read(q).rgb - curr.read(q).rgb);\n"
+    "            if (max(max(dn.r, dn.g), dn.b) > 0.002f) return true;\n"
+    "        }\n"
+    "    }\n"
+    "    return false;\n"
+    "}\n"
+    "inline float3 edge_guard_color(float3 guarded, float3 b, float2 uv, texture2d<float> prev,\n"
+    "    texture2d<float> curr, texture2d<float, access::read> motion,\n"
+    "    texture2d<float, access::read> depth, float4 params) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    // A slow foreground silhouette can pick up road pixels even when\n"
+    "    // the two rendered colours disagree because the camera is bobbing.\n"
+    "    float3 difference = abs(guarded - b);\n"
+    "    if (max(max(difference.r, difference.g), difference.b) < 0.025f) return guarded;\n"
+    "    int2 size = int2(motion.get_width(), motion.get_height());\n"
+    "    int2 p = clamp(int2(uv * float2(size)), int2(0), size - 1);\n"
+    "    float2 velocity = motion.read(uint2(p)).xy * params.xy;\n"
+    "    float speed = length(velocity);\n"
+    "    float z = depth.read(uint2(p)).r;\n"
+    "    float nearZ = params.z > 0 ? z : 1.0f - z;\n"
+    "    if (!isfinite(speed) || speed >= 8.0f || nearZ <= 0.0f) return guarded;\n"
+    "    // Require a depth step and a large velocity jump at the same edge.\n"
+    "    // This also works on side views, with either depth convention.\n"
+    "    constexpr int2 taps[] = { int2(0,3), int2(0,-3), int2(3,0), int2(-3,0),\n"
+    "                              int2(0,8), int2(0,-8), int2(8,0), int2(-8,0) };\n"
+    "    float edge = 0;\n"
+    "    for (uint i = 0; i < 8; ++i) {\n"
+    "        uint2 q = uint2(clamp(p + taps[i], int2(0), size - 1));\n"
+    "        float other = depth.read(q).r;\n"
+    "        other = params.z > 0 ? other : 1.0f - other;\n"
+    "        float2 mv = motion.read(q).xy * params.xy;\n"
+    "        float jump = length(mv - velocity);\n"
+    "        if (other < nearZ * 0.93f && length(mv) > speed + 6.0f)\n"
+    "            edge = max(edge, smoothstep(6.0f, 14.0f, jump));\n"
+    "    }\n"
+    "    if (edge <= 0) return guarded;\n"
+    "    // Reconstruct the foreground halfway along its own motion. Refuse\n"
+    "    // the correction where the two reprojected samples do not agree.\n"
+    "    float2 delta = velocity * 0.5f / float2(size);\n"
+    "    float3 now = curr.sample(bilinear, uv - delta).rgb;\n"
+    "    float3 old = prev.sample(bilinear, uv + delta).rgb;\n"
+    "    float confidence = 1.0f - smoothstep(0.06f, 0.18f, length(now - old));\n"
+    "    float weight = edge * confidence * (1.0f - smoothstep(4.0f, 8.0f, speed));\n"
+    "    return mix(guarded, (now + old) * 0.5f, weight);\n"
+    "}\n"
+    "fragment float4 fg_guard_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
+    "    constant uint &linear [[buffer(0)]]) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
+    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "    return float4(guard_color(m, a, b), 1);\n"
+    "}\n"
+    "fragment float4 fg_guard_split_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
+    "    texture2d<float> ui [[texture(3)]], constant uint &linear [[buffer(0)]]) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    bool expand = linear != 0 || mid.get_width() != curr.get_width() || mid.get_height() != curr.get_height();\n"
+    "    if (is_ui_pixel(ui, curr, v.uv, expand)) return float4(m, 1);\n"
+    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
+    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "    return float4(guard_color(m, a, b), 1);\n"
+    "}\n"
+    "fragment float4 fg_edge_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
+    "    texture2d<float, access::read> motion [[texture(3)]], texture2d<float, access::read> depth [[texture(4)]],\n"
+    "    constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
+    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "    return float4(edge_guard_color(guard_color(m, a, b), b, v.uv, prev, curr, motion, depth, params), 1);\n"
+    "}\n"
+    "fragment float4 fg_edge_split_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
+    "    texture2d<float, access::read> motion [[texture(3)]], texture2d<float, access::read> depth [[texture(4)]],\n"
+    "    texture2d<float> ui [[texture(5)]], constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    bool expand = linear != 0 || mid.get_width() != curr.get_width() || mid.get_height() != curr.get_height();\n"
+    "    if (is_ui_pixel(ui, curr, v.uv, expand)) return float4(m, 1);\n"
+    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
+    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "    return float4(edge_guard_color(guard_color(m, a, b), b, v.uv, prev, curr, motion, depth, params), 1);\n"
+    "}\n"
      "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> "
      "plane [[texture(0)]]) {\n"
      "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
@@ -834,4 +862,59 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed) {
     hud->color[2] = 0.35f;
     hud->color[3] = 1.0f;
   }
+}
+
+static id<MTLRenderPipelineState> make_present_pipeline(void)
+{
+    if (present_pipeline) return present_pipeline;
+    NSError *e = nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:nil error:&e];
+    if (!library) {
+        fprintf(stderr, "winmac_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        return nil;
+    }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [library newFunctionWithName:@"present_vertex"];
+    d.fragmentFunction = [library newFunctionWithName:@"present_fragment"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    d.fragmentFunction = [library newFunctionWithName:@"present_linear_fragment"];
+    present_linear_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    // Reject inconsistent intermediate colors in the existing presentation
+    // pass, before drawing the HUD. Only the guard reads both rendered frames.
+    const char *guard = getenv("WINMAC_METALFX_FG_GUARD");
+    if (guard && !strcmp(guard, "1")) {
+        d.fragmentFunction = [library newFunctionWithName:@"fg_guard_fragment"];
+        fg_guard_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        d.fragmentFunction = [library newFunctionWithName:@"fg_guard_split_fragment"];
+        fg_guard_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        const char *edge = getenv("WINMAC_METALFX_FG_EDGE");
+        if (edge && !strcmp(edge, "1")) {
+            d.fragmentFunction = [library newFunctionWithName:@"fg_edge_fragment"];
+            fg_edge_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+            d.fragmentFunction = [library newFunctionWithName:@"fg_edge_split_fragment"];
+            fg_edge_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+            fprintf(stderr, "winmac_metal: FG motion edge guard %s\n",
+                    fg_edge_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
+        }
+        fprintf(stderr, "winmac_metal: FG color guard %s\n",
+                fg_guard_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
+    }
+    // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
+    d.fragmentFunction = [library newFunctionWithName:@"overlay_fragment"];
+    d.colorAttachments[0].blendingEnabled = YES;
+    d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+    d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    overlay_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    // Live FPS HUD overlay (drawn on top of game & UI overlay).
+    d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
+    d.fragmentFunction = [library newFunctionWithName:@"fps_hud_fragment"];
+    fps_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    // The layer's own panels (entry 18): the counter's rectangle, a texture's texels in it.
+    d.fragmentFunction = [library newFunctionWithName:@"panel_fragment"];
+    d.colorAttachments[0].blendingEnabled = NO;
+    panel_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    return present_pipeline;
 }
