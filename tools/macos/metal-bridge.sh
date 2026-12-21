@@ -181,7 +181,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 38
+#define ABI 40
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1132,6 +1132,7 @@ static void install_left_title(NSWindow *window)
     [container resizeForWindow:nil];
 }
 
+#include "hdr.h"
 #include "layer-hud.h"
 
 
@@ -2303,7 +2304,7 @@ static void discord_rpc_start(void)
 
 
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's pipeline rows.
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
+struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done, pq; };
 static BOOL fg_drawable_fallback(void)
 {
     static dispatch_once_t once;
@@ -2377,8 +2378,8 @@ static NTSTATUS present(void *p)
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderPipelineState> pipeline = a->texture ? make_present_pipeline() : nil;
-        if (!pipeline && (fps_overlay_enabled() || panels_shown)) make_present_pipeline();
+        id<MTLRenderPipelineState> pipeline = a->texture ? make_present_pipeline(a->pq) : nil;
+        if (!pipeline && (fps_overlay_enabled() || panels_shown)) make_present_pipeline(0);
         if (fit) {
             pass.colorAttachments[0].loadAction = MTLLoadActionClear;
             pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
@@ -2888,7 +2889,7 @@ static NTSTATUS present(void *p)
                     replayGuard && !scaled ? fg_guard_pipeline : nil, fence, NO))
                 fprintf(stderr, "frame capture unavailable: check output directory, existing frame, plane and texture formats\n");
         }
-        int lv_frame = frame_levels_on() && pipeline && plane;
+        int lv_frame = frame_levels_on() && pipeline && plane && !hdr_on();
         if (lv_frame) frame_levels(commands, plane);
         NSMutableArray<id<MTLAllocation>> *pres_defer_unres = defer_unresident_take();
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -3920,7 +3921,7 @@ static NTSTATUS make_graphics(void *p)
             }
             if (a->kind == 2) three(json, "num_threads", a->threads);
             id<MTLRenderPipelineState> pipeline = wire_overlay_pipeline(first, a->kind == 2, a->topology, a->threads,
-                                                                        a->colors[0], a->blend[0], a->err, sizeof(a->err));
+                                                                        a->colors, a->blend, a->err, sizeof(a->err));
             a->convert_us = (now_ns() - t) / 1000;
             if (!pipeline) return 0;
             a->handle = hand_out(pipeline);
@@ -6808,15 +6809,15 @@ static NTSTATUS submit(void *p)
                 END_BLIT
                 break;
             case K_WIRE_RESOLVE: {
-                if (len != 7) { ok = 0; break; }
+                if (len != 11) { ok = 0; break; }
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 RESET_COMPUTE_CACHE();
-                if (wire_resolve(compute, OBJ(o[0]), OBJ(o[1]), o)) compute_dirty = 0;
+                if (wire_resolve(compute, OBJ(o[0]), OBJ(o[1]), OBJ(o[2]), o)) compute_dirty = 0;
                 break;
             }
             case K_SPATIAL_UPSCALE: {
-                if (len != 7) { ok = 0; break; }
+                if (len != 11) { ok = 0; break; }
                 id<MTLTexture> src_tex = OBJ(o[0]);
                 id<MTLTexture> dst_tex = OBJ(o[1]);
                 if (!src_tex || !dst_tex) { ok = 0; break; }
@@ -9369,6 +9370,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     bridge_vm_remap,
     vm_detach,
     host_memory,
+    hdr_display,
 };
 OBJC
 /usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
