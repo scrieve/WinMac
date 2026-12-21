@@ -43,7 +43,7 @@ static u64 mtl4_pres_idx = 0;
 // drawn frames 2n+1, as on the Metal 3 path.
 static int stream_mtl4_copy(id<MTL4CommandBuffer> cb, id<MTLTexture> tex,
                             id<MTLRenderPipelineState> pipeline,
-                            id<MTL4ArgumentTable> at_v, id<MTL4ArgumentTable> at_f)
+                            id<MTL4ArgumentTable> at_v, id<MTL4ArgumentTable> at_f) API_AVAILABLE(macos(26.0))
 {
     if (!cb || !tex || !pipeline || !stream_enabled()) return -1;
     id<MTLTexture> dst = stream_target(tex.width, tex.height);

@@ -64,16 +64,14 @@ pub fn window_title() -> &'static str {
     TITLE.get_or_init(|| title_with(std::env::var("WINMAC_REVISION").ok().as_deref()))
 }
 
-/// `WINMAC_HEADLESS=1`: no window is shown; see [`host::headless`].
+/// `WINMAC_HEADLESS=1`: no window is shown. The bridge presents to an
+/// off-screen Metal layer and the picture goes only to the stream surface
+/// (`WINMAC_STREAM_SURFACE`).
 pub fn headless() -> bool {
-    #[cfg(windows)]
-    {
-        host::headless()
-    }
-    #[cfg(not(windows))]
-    {
+    static HEADLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HEADLESS.get_or_init(|| {
         std::env::var_os("WINMAC_HEADLESS").is_some_and(|v| v != "0" && !v.is_empty())
-    }
+    })
 }
 
 fn title_with(revision: Option<&str>) -> String {

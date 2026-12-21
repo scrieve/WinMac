@@ -1369,7 +1369,7 @@ impl Metal {
         }
         let (width, height) = size.unwrap_or((1280, 720));
         // WINMAC_HEADLESS: no window; the bridge makes an off-screen layer.
-        let hwnd = if crate::host::headless() {
+        let hwnd = if crate::headless() {
             windows::Win32::Foundation::HWND(std::ptr::null_mut())
         } else {
             match crate::host::title_window() {
@@ -1393,7 +1393,7 @@ impl Metal {
             tracing::warn!(tries = p.failures, "metal: no layer on the window yet: {}", bridge::text(&args.err));
             return false;
         }
-        if crate::host::headless() {
+        if crate::headless() {
             tracing::info!(width = args.width, height = args.height, "metal: presenting to an off-screen layer (WINMAC_HEADLESS)");
         } else {
             tracing::info!(width = args.width, height = args.height, "metal: presenting through the window's Metal layer");
