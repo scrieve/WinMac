@@ -2762,15 +2762,15 @@ mod host {
         }
 
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            static MAPPING: LazyLock<bind::Bindings> = LazyLock::new(bind::load);
             let t = now();
             if !host_pads_enabled() {
                 return self.rearm.pad(slot, Some(None), t);
             }
             // A phone's pad (GTA6 Stream app) wins slot 0 while its packets are fresh.
             if slot == 0 && let Some(mut pad) = netpad::snapshot() {
-                static NET_MAPPING: LazyLock<bind::Bindings> = LazyLock::new(bind::load);
                 if !xbox_layout() {
-                    pad.buttons = NET_MAPPING.remap(pad.buttons);
+                    pad.buttons = MAPPING.remap(pad.buttons);
                 }
                 self.watch.pad(slot, Some((pad, 0)), t);
                 return Some(pad);
@@ -2839,7 +2839,6 @@ mod host {
                 return self.rearm.pad(slot, Some(None), t);
             }
             self.empty_until[slot] = None;
-            static MAPPING: LazyLock<bind::Bindings> = LazyLock::new(bind::load);
             let mut pad = convert(&state.Gamepad);
             if !xbox_layout() {
                 pad.buttons = MAPPING.remap(pad.buttons);
