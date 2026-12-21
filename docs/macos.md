@@ -1080,6 +1080,16 @@ All of these are off by default and only log; they change nothing else.
 | `WINMAC_METALFX_PREWARM=0` | Makes no MetalFX temporal scaler in the background at the first present. By default the one the last start used is made then (its key is kept as `temporal-scaler.key` beside the Metal shader cache), so the first upscale in the world does not wait for it; `<render size>,<output size>` names one instead (`docs/tuning.md`). |
 | `WINMAC_SILENT_AUDIO=1` | Routes title playback to WinMac's silent spatial-audio endpoint even when the host has an active output device, keeping the title's playback clock running during muted or automated runs. Hosts without an active render device use the silent endpoint automatically. |
 
+### Streaming (the phone and the Mac viewer)
+
+The GTA6 Stream host reads the picture and carries the phone's pad through these switches:
+
+| Switch | What it does |
+| --- | --- |
+| `WINMAC_HEADLESS=1` | Makes no window. The bridge makes an off-screen Metal layer sized to the presented plane (1280x720 until the plane is known) and presents there; the title's window gets no stand-in. |
+| `WINMAC_STREAM_SURFACE=<file>` | Copies every presented picture, drawn frames numbered `2n+1` and frame-generated ones `2n`, into one of two shared IOSurfaces at the plane's own size, and writes `<file>` (4096 bytes): `STRM`, version 1, the surface ID of the latest complete frame, its size and BGRA format; at byte 32 the count of frames published, and from byte 64 sixteen 16-byte entries `{u32 surface ID, u32 pad, u64 frame}` the host walks forward from where it last read. |
+| `WINMAC_NET_PAD=1` | The phone's pad: a UDP listener on port 19876 (16-byte big-endian packets, magic `0x4750`; `crates/winmac-hle/src/modules/gameinput_netpad.rs`) takes host slot 0 while a packet arrived in the last 1.5 s, and the host's own pads come back when they stop. Off unless set. |
+
 ## Checks against your own copy of the Microsoft GDK
 
 If you have the GDK (with its Xbox parts), three checks compare WinMac's code with Microsoft's. They only read the SDK's files where you keep them. Never copy its headers or DLLs into the repository ([asset-policy.md](asset-policy.md)).

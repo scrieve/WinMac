@@ -31,7 +31,7 @@ const STALE: Duration = Duration::from_millis(1500);
 
 static PAD: OnceLock<Mutex<Option<(PadState, Instant)>>> = OnceLock::new();
 
-/// `WINMAC_NET_PAD` (on unless unset, empty, `0` or `off`).
+/// `WINMAC_NET_PAD` (off unless set; empty, `0` or `off` also leaves it off).
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
