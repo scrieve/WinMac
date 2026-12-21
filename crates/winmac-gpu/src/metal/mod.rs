@@ -1384,7 +1384,9 @@ impl Metal {
                 },
             }
         };
-        let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: 0, height: 0, err: [0; 128] };
+        // width/height: the wanted drawable size for the off-screen layer
+        // (WINMAC_HEADLESS), the presented plane's when known.
+        let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: width as u64, height: height as u64, err: [0; 128] };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Layer, &mut args) };
         if args.ok == 0 {

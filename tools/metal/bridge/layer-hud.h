@@ -27,18 +27,11 @@ static NTSTATUS make_layer(void *p) {
     // made; the picture is presented to this layer and the stream host
     // reads the shared surface (WINMAC_STREAM_SURFACE) only.
     if (!layer && a->hwnd == 0) {
-      // The drawable is the picture's size (WINMAC_OUTPUT): frame generation
-      // draws its made frames into the second drawable, so a 64x64 drawable
-      // would make 64x64 made frames.
-      int dw = 64, dh = 64;
-      const char *out = getenv("WINMAC_OUTPUT");
-      if (out) {
-        int w, h;
-        if (sscanf(out, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
-          dw = w;
-          dh = h;
-        }
-      }
+      // The drawable is the presented plane's size (a->width x a->height,
+      // from the Rust side): frame generation draws its made frames into the
+      // second drawable at that size.
+      int dw = a->width > 0 ? (int)a->width : 1280;
+      int dh = a->height > 0 ? (int)a->height : 720;
       macdrv->on_main_thread(^{
         CAMetalLayer *made = [CAMetalLayer layer];
         made.device = device;
@@ -54,8 +47,8 @@ static NTSTATUS make_layer(void *p) {
         SAY(a->err, "no off-screen Metal layer");
         return 0;
       }
-      a->width = 64;
-      a->height = 64;
+      a->width = (u64)dw;
+      a->height = (u64)dh;
       a->ok = 1;
       return 0;
     }
