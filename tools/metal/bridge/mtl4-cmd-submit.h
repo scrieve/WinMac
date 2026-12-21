@@ -1053,9 +1053,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     M4_PREP_DISPATCH();
                     if (!ok) break;
                     int direct = direct_dispatch(o, direct_ind_c);
+                    u64 ind_addr = 0;
                     if (direct) {
+                        __unsafe_unretained id<MTLBuffer> ind_buf = OBJ(o[1]);
+                        ind_addr = ind_buf ? (ind_buf.gpuAddress + o[2]) : o[1];
                         enum indirect_fence reason = indirect_fence_for(direct_ind_c, ind_c_saw_barrier,
-                            cur_cpipe && cur_cpipe != o[8], previous_indirect_buffer, o[1]);
+                            cur_cpipe && cur_cpipe != o[8], previous_indirect_buffer, ind_addr);
                         if (compute_wrote_since_enc && reason != IND_NONE) {
                             M4_END_CE4();
                             M4_PREP_DISPATCH();
@@ -1194,7 +1197,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                     ce4_stages_dirty |= MTLStageDispatch;
                     compute_dirty = 1;
-                    previous_indirect_buffer = direct ? o[1] : 0;
+                    previous_indirect_buffer = direct ? ind_addr : 0;
                     compute_wrote_since_enc = 1;
                     break;
                 }
@@ -1423,7 +1426,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     || kk == K_RT_POSITIONS || kk == K_SYNC_DEPTH || kk == K_AMBIENT
                                     || kk == K_TEMPORAL_UPSCALE || kk == K_SPATIAL_UPSCALE
                                     || kk == K_EXPAND_RECTS_INDIRECT || kk == K_DRAIN || kk == K_RESOLVE
-                                    || kk == K_CLEAR_RECT) {
+                                    || kk == K_CLEAR_RECT || kk == K_WIRE_RESOLVE) {
                                     break;
                                 }
                                 if (kk == K_BARRIER) {
@@ -2435,6 +2438,37 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 compute_dirty = 1;
                 break;
             }
+            case K_WIRE_RESOLVE: {
+                // WINMAC_WIRE_OVERLAY (wire-overlay.h): darkens the upscaled output by the wire coverage.
+                if (len != 7) { ok = 0; break; }
+                id<MTLTexture> cov_tex = o[0] ? OBJ(o[0]) : nil;
+                id<MTLTexture> dst_tex = o[1] ? OBJ(o[1]) : nil;
+                id<MTLComputePipelineState> wp_pipe = dst_tex ? wire_resolve_pipeline(dst_tex.pixelFormat == MTLPixelFormatR32Uint) : nil;
+                if (!cov_tex || !wp_pipe) break;
+                struct wire_resolve_params wp = {
+                    { (uint32_t)(o[2] & 0xffffffffull), (uint32_t)(o[2] >> 32) },
+                    wire_f32(o[3] & 0xffffffffull), 0.0f,
+                    { wire_f32(o[4] & 0xffffffffull), wire_f32(o[4] >> 32), wire_f32(o[5] & 0xffffffffull), 0.0f },
+                };
+                M4_PREP_DISPATCH();
+                if (!ok) break;
+                if (compute_dirty) {
+                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                }
+                [ce4 setComputePipelineState:wp_pipe];
+                M4_RESET_C();
+                [at_c setTexture:cov_tex.gpuResourceID atIndex:0];
+                [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
+                [at_c setAddress:M4_TLAB(&wp, sizeof(wp)) atIndex:0];
+                [ce4 dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
+                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+                ce4_stages_dirty |= MTLStageDispatch;
+                compute_dirty = 0;
+                break;
+            }
             case K_SPATIAL_UPSCALE: {
                 if (len != 7) { ok = 0; break; }
                 id<MTLTexture> src_tex = o[0] ? OBJ(o[0]) : nil;
@@ -2810,6 +2844,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     gt_cur->pipe = GT_MFX_TEMPORAL; gt_cur->pipes = 1; gt_cur->last_pipe = GT_MFX_TEMPORAL;
                                 }
                                 [ts4 encodeToCommandBuffer:cb4];
+                                ts4.colorTexture = nil; ts4.depthTexture = nil;
+                                ts4.motionTexture = nil; ts4.outputTexture = nil;
+                                ts4.exposureTexture = nil; ts4.reactiveMaskTexture = nil;
                                 if (gt4_heap && gt_cur) {
                                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
                                     gt_n++; gt_cur = NULL;
@@ -2971,6 +3008,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             previous_f4 = current_f4;
 #endif
                             if (!encoded_fsr4) [mfx_temporal encodeToCommandBuffer:mfx_cb];
+                            mfx_temporal.colorTexture = nil; mfx_temporal.depthTexture = nil;
+                            mfx_temporal.motionTexture = nil; mfx_temporal.outputTexture = nil;
+                            mfx_temporal.exposureTexture = nil; mfx_temporal.reactiveMaskTexture = nil;
                             mtl4_sync_from_m3(mfx_cb);
                             u64 mfx_commit_ns = now_ns();
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -3133,6 +3173,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     gt_cur->pipe = GT_MFX_SPATIAL; gt_cur->pipes = 1; gt_cur->last_pipe = GT_MFX_SPATIAL;
                                 }
                                 [ss4 encodeToCommandBuffer:cb4];
+                                ss4.colorTexture = nil; ss4.outputTexture = nil;
                                 if (gt4_heap && gt_cur) {
                                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
                                     gt_n++; gt_cur = NULL;
@@ -3192,6 +3233,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
                             mtl4_sync_to_m3(mfx_cb);
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
+                            mfx_spatial.colorTexture = nil; mfx_spatial.outputTexture = nil;
                             mtl4_sync_from_m3(mfx_cb);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 atomic_fetch_sub(&cb_inflight, 1);
@@ -3320,6 +3362,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             if (done_gtr) memcpy(done_gtr, gt_rec, (size_t)done_gtn * sizeof(struct gt_rec));
         }
 
+        NSMutableArray<id<MTLAllocation>> *sub4_defer_unres = defer_unresident_take();
         uint32_t cb_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
         MTL4CommitOptions *opts = [MTL4CommitOptions new];
         u64 end_commit_ns = now_ns();
@@ -3338,6 +3381,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             free(done_gtr);
             if (cb_post_done) { for (void (^blk)(int) in cb_post_done) blk(fb_ok); }
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
+            defer_unresident_drain(sub4_defer_unres);
             (void)cb_retain;
             mtl4_comp_mark(serial);
             dispatch_semaphore_signal(done_sem);
