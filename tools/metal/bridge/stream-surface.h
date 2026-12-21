@@ -17,6 +17,14 @@ static struct stream_header *stream_hdr;
 static IOSurfaceRef stream_surface[2];
 static id<MTLTexture> stream_tex[2];
 static int stream_next;
+static int stream_hdr_fmt = -1;
+
+// The surface's pixel format: BGRA8, or 10-bit RGB ('l10r', ARGB2101010LEPacked) with HDR10 output
+// (hdr.h) so the stream carries the title's PQ picture, matching the BGR10A2Unorm drawable.
+static uint32_t stream_pixel_format(void)
+{
+    return hdr_on() ? 0x6c313072u : 0x42475241u;
+}
 
 static int stream_enabled(void)
 {
@@ -44,7 +52,8 @@ static int stream_enabled(void)
 // picture's size changes.
 static id<MTLTexture> stream_target(NSUInteger width, NSUInteger height)
 {
-    if (stream_tex[0] && (stream_tex[0].width != width || stream_tex[0].height != height)) {
+    int hdr = hdr_on();
+    if (stream_tex[0] && (stream_tex[0].width != width || stream_tex[0].height != height || stream_hdr_fmt != hdr)) {
         stream_tex[0] = nil;
         stream_tex[1] = nil;
         for (int i = 0; i < 2; i++) {
@@ -52,18 +61,19 @@ static id<MTLTexture> stream_target(NSUInteger width, NSUInteger height)
         }
     }
     if (!stream_tex[0]) {
+        stream_hdr_fmt = hdr;
         NSDictionary *props = @{
             (id)kIOSurfaceWidth: @(width),
             (id)kIOSurfaceHeight: @(height),
             (id)kIOSurfaceBytesPerElement: @(4),
-            (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241),   // 'BGRA'
+            (id)kIOSurfacePixelFormat: @(stream_pixel_format()),
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
             // Named in the registry so the stream host can look it up by ID.
             (id)kIOSurfaceIsGlobal: @YES,
 #pragma clang diagnostic pop
         };
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:hdr ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm
                                                                                       width:width height:height mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModeShared;

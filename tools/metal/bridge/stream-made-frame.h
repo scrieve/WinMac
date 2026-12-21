@@ -42,7 +42,7 @@ static void stream_publish(int slot, uint64_t frame_seq, uint32_t w, uint32_t h)
     return;
   stream_hdr->width = w;
   stream_hdr->height = h;
-  stream_hdr->pixel_format = 0x42475241;
+  stream_hdr->pixel_format = stream_pixel_format();
   stream_ring_put(IOSurfaceGetID(surface), frame_seq);
 }
 
