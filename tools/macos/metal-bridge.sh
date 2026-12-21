@@ -322,15 +322,6 @@ static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
 // The pool's size in GiB; its count in *n and its used bytes in GiB in *used. Call with the pool's lock held.
 static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n, double *used)
 {
-    // Snapshot before iterating: prune_heap_pool_locked (called from
-    // prune_empty_tex_heaps) modifies the same pools via removeObjectAtIndex.
-    // Fast-enumerating while another thread removes objects raises
-    // "Collection was mutated while being enumerated".  A copy is cheap
-    // because a heap pool rarely exceeds a few hundred entries.  Iterating
-    // over a snapshot also gives a consistent view across all three calls
-    // in say_memory (tex, rt, buf) instead of seeing the pool shrink between
-    // the first and last pool_gib invocation.
-    NSArray<id<MTLHeap>> *snap = [pool copy];
     double t = 0, u = 0;
     *n = (int)pool.count;
     for (id<MTLHeap> h in pool) { t += h.size; u += h.usedSize; }
@@ -2874,33 +2865,11 @@ static NTSTATUS present(void *p)
         [encoder endEncoding];
         // WINMAC_STREAM_SURFACE: the same picture at its own size into the
         // shared surface the stream host reads.
-        int stream_published = -1;
-        NSUInteger stream_width = 0, stream_height = 0;
-        if (plane && pipeline && stream_enabled()) {
-            id<MTLTexture> stream_dst = stream_target(plane.width, plane.height);
-            if (stream_dst) {
-                MTLRenderPassDescriptor *stream_pass = [MTLRenderPassDescriptor renderPassDescriptor];
-                stream_pass.colorAttachments[0].texture = stream_dst;
-                stream_pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                stream_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                id<MTLRenderCommandEncoder> stream_enc = [commands renderCommandEncoderWithDescriptor:stream_pass];
-                [stream_enc setViewport:(MTLViewport){0, 0, (double)plane.width, (double)plane.height, 0, 1}];
-                [stream_enc waitForFence:fence beforeStages:MTLRenderStageFragment];
-                [stream_enc setRenderPipelineState:pipeline];
-                [stream_enc setFragmentTexture:plane atIndex:0];
-                [stream_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                if (a->overlay && overlay_pipeline) {
-                    [stream_enc setRenderPipelineState:overlay_pipeline];
-                    [stream_enc setFragmentTexture:OBJ(a->overlay) atIndex:0];
-                    [stream_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                }
-                [stream_enc endEncoding];
-                stream_published = stream_next;
-                stream_width = plane.width;
-                stream_height = plane.height;
-                stream_next ^= 1;
-            }
-        }
+        int stream_slot = stream_copy(commands, plane, pipeline, a->overlay ? OBJ(a->overlay) : nil,
+                                      overlay_pipeline, fence);
+        if (stream_slot >= 0)
+            stream_copy_done(commands, stream_slot, (uint32_t)plane.width, (uint32_t)plane.height,
+                             a->frame * 2 + 1);
         if (replay_request(a->frame)) {
             const char *folder = getenv("WINMAC_FRAME_DIR");
             NSString *path = folder && *folder ? [NSString stringWithFormat:@"%s/frame-%llu.wmf1", folder, a->frame] : nil;
@@ -2918,19 +2887,6 @@ static NTSTATUS present(void *p)
                     linear, fit, linear ? present_linear_pipeline : pipeline,
                     replayGuard && !scaled ? fg_guard_pipeline : nil, fence, NO))
                 fprintf(stderr, "frame capture unavailable: check output directory, existing frame, plane and texture formats\n");
-        }
-        if (stream_published >= 0) {
-            u64 stream_frame = a->frame * 2 + 1;
-            int stream_slot = stream_published;
-            [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                if (done.status != MTLCommandBufferStatusCompleted || !stream_hdr) return;
-                IOSurfaceRef surface = stream_surface[stream_slot];
-                if (!surface) return;
-                stream_hdr->width = (uint32_t)stream_width;
-                stream_hdr->height = (uint32_t)stream_height;
-                stream_hdr->pixel_format = 0x42475241;
-                stream_ring_put(IOSurfaceGetID(surface), stream_frame);
-            }];
         }
         int lv_frame = frame_levels_on() && pipeline && plane;
         if (lv_frame) frame_levels(commands, plane);

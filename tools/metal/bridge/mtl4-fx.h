@@ -69,13 +69,7 @@ static int stream_mtl4_copy(id<MTL4CommandBuffer> cb, id<MTLTexture> tex,
 
 static void stream_mtl4_done(int slot, uint64_t frame_seq, uint32_t w, uint32_t h)
 {
-    if (slot < 0 || !stream_hdr) return;
-    IOSurfaceRef surface = stream_surface[slot & 1];
-    if (!surface) return;
-    stream_hdr->width = w;
-    stream_hdr->height = h;
-    stream_hdr->pixel_format = 0x42475241;
-    stream_ring_put(IOSurfaceGetID(surface), frame_seq);
+    if (slot >= 0) stream_publish(slot, frame_seq, w, h);
 }
 
 static __strong id mtl4_at_pres_v;

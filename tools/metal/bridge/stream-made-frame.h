@@ -32,43 +32,71 @@ static void stream_ring_put(uint32_t id, uint64_t frame) {
   os_unfair_lock_unlock(&stream_ring_lock);
 }
 
-// Encodes the copy of `tex` into the next stream surface on `cb` and, when `cb`
-// completes, publishes it with frame number `frame_seq` (drawn frames are
-// numbered 2n+1 and made frames 2n, so both move the reader on and never
-// repeat).
-static void stream_publish_made(id<MTLTexture> tex, id<MTLCommandBuffer> cb,
-                                id<MTLRenderPipelineState> pipeline,
-                                u64 frame_seq) {
-  if (!tex || !cb || !pipeline || !stream_enabled())
+// Records stream surface `slot` as the latest complete frame; called from a
+// command buffer's completion handler.
+static void stream_publish(int slot, uint64_t frame_seq, uint32_t w, uint32_t h) {
+  if (!stream_hdr)
     return;
+  IOSurfaceRef surface = stream_surface[slot & 1];
+  if (!surface)
+    return;
+  stream_hdr->width = w;
+  stream_hdr->height = h;
+  stream_hdr->pixel_format = 0x42475241;
+  stream_ring_put(IOSurfaceGetID(surface), frame_seq);
+}
+
+// Encodes the copy of `tex` into the next stream surface on a Metal 3 `cb` and
+// returns its slot, -1 when there is nothing to copy. `overlay` is drawn over
+// the picture, `fence` is waited for first.
+static int stream_copy(id<MTLCommandBuffer> cb, id<MTLTexture> tex,
+                       id<MTLRenderPipelineState> pipeline,
+                       id<MTLTexture> overlay,
+                       id<MTLRenderPipelineState> overlay_pipeline,
+                       id<MTLFence> fence) {
+  if (!cb || !tex || !pipeline || !stream_enabled())
+    return -1;
   id<MTLTexture> dst = stream_target(tex.width, tex.height);
   if (!dst)
-    return;
-  MTLRenderPassDescriptor *pass =
-      [MTLRenderPassDescriptor renderPassDescriptor];
+    return -1;
+  MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
   pass.colorAttachments[0].texture = dst;
   pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-  id<MTLRenderCommandEncoder> enc =
-      [cb renderCommandEncoderWithDescriptor:pass];
-  [enc setViewport:(MTLViewport){0, 0, (double)tex.width, (double)tex.height, 0,
-                                 1}];
+  id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+  [enc setViewport:(MTLViewport){0, 0, (double)tex.width, (double)tex.height, 0, 1}];
+  if (fence)
+    [enc waitForFence:fence beforeStages:MTLRenderStageFragment];
   [enc setRenderPipelineState:pipeline];
   [enc setFragmentTexture:tex atIndex:0];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  if (overlay && overlay_pipeline) {
+    [enc setRenderPipelineState:overlay_pipeline];
+    [enc setFragmentTexture:overlay atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  }
   [enc endEncoding];
   int slot = stream_next;
   stream_next ^= 1;
-  NSUInteger w = tex.width, h = tex.height;
+  return slot;
+}
+
+// Publishes `slot` as frame `frame_seq` when `cb` completes.
+static void stream_copy_done(id<MTLCommandBuffer> cb, int slot, uint32_t w,
+                             uint32_t h, u64 frame_seq) {
+  if (slot < 0)
+    return;
   [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-    if (done.status != MTLCommandBufferStatusCompleted || !stream_hdr)
-      return;
-    IOSurfaceRef surface = stream_surface[slot];
-    if (!surface)
-      return;
-    stream_hdr->width = (uint32_t)w;
-    stream_hdr->height = (uint32_t)h;
-    stream_hdr->pixel_format = 0x42475241;
-    stream_ring_put(IOSurfaceGetID(surface), frame_seq);
+    if (done.status == MTLCommandBufferStatusCompleted)
+      stream_publish(slot, frame_seq, w, h);
   }];
+}
+
+// A made frame: drawn frames are numbered 2n+1 and made frames 2n, so both
+// move the reader on and never repeat.
+static void stream_publish_made(id<MTLTexture> tex, id<MTLCommandBuffer> cb,
+                                id<MTLRenderPipelineState> pipeline,
+                                u64 frame_seq) {
+  int slot = stream_copy(cb, tex, pipeline, nil, nil, nil);
+  stream_copy_done(cb, slot, (uint32_t)tex.width, (uint32_t)tex.height, frame_seq);
 }
